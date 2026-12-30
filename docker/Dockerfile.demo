@@ -1,0 +1,74 @@
+# PRENOM (IROS 2025): RGB-D object mapping with category-level NeRF priors, headless, NVIDIA GPU required.
+#
+# Before the build, fetch the submodules (.gitmodules uses SSH; this works without a key):
+#   git -c url."https://github.com/".insteadOf=git@github.com: submodule update --init --recursive
+# Build:
+#   docker build -f docker/Dockerfile.demo -t osrr/snt-arg__prenom:demo .
+# Demo (downloads S0, 326 MB, from the authors' public folder):
+#   docker run --rm --gpus all osrr/snt-arg__prenom:demo
+# With a sequence that is already on disk (folder with config.yaml, img.txt, rgb/, ...):
+#   docker run --rm --gpus all -v <sequence>:/data/seq:ro osrr/snt-arg__prenom:demo
+# Other GPU generations: --build-arg CUDA_ARCH=<compute capability without the dot>, for example 75 or 90.
+#
+# The authors' Dockerfile is not used: it needs SSH keys as build arguments and the repository snt-arg/sap_nerf.
+# Library versions follow it (CUDA 11.8, Ubuntu 20.04, Pangolin aff6883, Eigen 3.4.0).
+FROM nvidia/cuda:11.8.0-devel-ubuntu20.04
+
+ARG CUDA_ARCH=86
+ARG JOBS=3
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl unzip git build-essential pkg-config patch \
+        libopencv-dev libpcl-dev libglew-dev libglvnd-dev libgl1-mesa-dev libegl1-mesa-dev \
+        libepoxy-dev libx11-dev libxrandr-dev libgomp1 python3 python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip install --no-cache-dir "pip==24.0" \
+    && python3 -m pip install --no-cache-dir "cmake==3.22.1" "numpy==1.22.0" "scipy==1.10.1" "trimesh==4.2.2" "fpsample==0.3.3"
+
+RUN git clone https://github.com/stevenlovegrove/Pangolin.git /opt/src/Pangolin \
+    && git -C /opt/src/Pangolin checkout aff6883c83f3fd7e8268a9715e84266c42e2efe3 \
+    && curl -fsSL https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz | tar xz -C /opt/src \
+    && cmake -S /opt/src/eigen-3.4.0 -B /opt/src/eigen-3.4.0/build && cmake --install /opt/src/eigen-3.4.0/build \
+    && cmake -S /opt/src/Pangolin -B /opt/src/Pangolin/build -DBUILD_EXAMPLES=OFF -DBUILD_TESTS=OFF -DBUILD_PANGOLIN_PYTHON=OFF \
+    && cmake --build /opt/src/Pangolin/build -j "${JOBS}" && cmake --install /opt/src/Pangolin/build \
+    && ldconfig && rm -rf /opt/src
+
+WORKDIR /prenom
+COPY dependencies dependencies
+COPY docker/headless.patch docker/headless.patch
+COPY examples examples
+
+# headless.patch: switches by environment variable (viewer, seed, ablations, one mesh file per object).
+# Without these variables the program behaves as upstream.
+RUN patch -p1 < docker/headless.patch \
+    && cd dependencies/Multi-Object-NeRF \
+    && cmake -S Core -B Core/build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTCNN_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
+    && cmake --build Core/build -j "${JOBS}"
+
+# libcuda.so.1 belongs to the driver and is only present in a running GPU container; the programs are linked
+# against the stub of the CUDA toolkit (-rpath-link is used by the linker only and is not stored in the programs).
+RUN mkdir -p /opt/cuda-stub && ln -s /usr/local/cuda/lib64/stubs/libcuda.so /opt/cuda-stub/libcuda.so.1
+ENV LDFLAGS="-Wl,-rpath-link,/opt/cuda-stub"
+RUN cd dependencies/Multi-Object-NeRF \
+    && cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build -j "${JOBS}"
+
+COPY third-party third-party
+RUN for d in dependencies/DBoW2 dependencies/g2o dependencies/line_lbd third-party/farthest_point_sampling; do \
+        cmake -S "$d" -B "$d/build" -DCMAKE_BUILD_TYPE=Release && cmake --build "$d/build" -j "${JOBS}" || exit 1; done
+
+COPY CMakeLists.txt CMakeLists.txt
+COPY include include
+COPY src src
+RUN mkdir -p lib && cmake -S . -B build && cmake --build build -j "${JOBS}"
+
+COPY lib/t_test.txt lib/t_test.txt
+COPY cookbook cookbook
+COPY vocabulary vocabulary
+COPY learntolearn learntolearn
+COPY docker docker
+
+RUN useradd --create-home --uid 1000 demo
+USER demo
+WORKDIR /home/demo
+CMD ["/prenom/docker/run_demo.sh"]

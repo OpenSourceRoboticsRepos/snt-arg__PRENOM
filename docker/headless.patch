@@ -1,0 +1,203 @@
+diff -ru a/dependencies/Multi-Object-NeRF/Core/src/nerf.cu b/dependencies/Multi-Object-NeRF/Core/src/nerf.cu
+--- a/dependencies/Multi-Object-NeRF/Core/src/nerf.cu	2026-12-30 08:02:41.789878631 +0100
++++ b/dependencies/Multi-Object-NeRF/Core/src/nerf.cu	2026-12-30 08:02:41.809878761 +0100
+@@ -32,6 +32,7 @@
+ #include <fstream>
+ #include <iostream>
+ #include <chrono>
++#include <cstdlib>
+ #include <GL/glew.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
+@@ -248,6 +249,14 @@
+ 
+     const bool densityLoaded = mpModel->mbLoadDensity;
+ 
++    // docker: optional time budget; steps are repeated until it is used up (nSteps is then ignored)
++    const char* budgetEnv = std::getenv("PRENOM_TIME_BUDGET_MS");
++    const long budgetMs = budgetEnv ? std::atol(budgetEnv) : 0;
++    const auto trainStart = std::chrono::steady_clock::now();
++    auto elapsedMs = [&trainStart]() {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - trainStart).count();
++    };
++
+     // generation of mesh is needed for point sampling in rays
+     if (mbVisualize || densityLoaded)
+     {
+@@ -263,7 +272,7 @@
+ 
+     //Training
+     // int total_time_spent = 0;
+-    for(int i=1;i<=nSteps;i++)
++    for(int i=1; budgetMs > 0 ? elapsedMs() < budgetMs : i<=nSteps; i++)
+     {
+         // auto start_time = std::chrono::high_resolution_clock::now(); 
+         mpModel->Train_Step(mpTrainData, nItersPerStep);
+@@ -283,6 +292,7 @@
+         }
+     }
+ 
++    std::cout << "[docker] offline training: " << mpModel->mnTrainingStep << " iterations in " << elapsedMs() << " ms" << std::endl;
+     if (mbSave)
+     {
+         // save the model
+@@ -336,7 +346,7 @@
+     }
+ 
+     // load appropriate model
+-    if (known)
++    if (known && std::getenv("PRENOM_NO_WEIGHTS") == nullptr)  // docker: ablation, random start values
+     {
+         if (!mpModel->LoadModel("cookbook/" + std::to_string(classId) + "/weights.json", false))
+         {
+@@ -362,6 +372,7 @@
+     cout<<"allocate_time: "<<std::chrono::duration_cast<std::chrono::milliseconds>(allocate_time - start).count()<<std::endl;
+ 
+     int train_step_count = 0;
++    long trainMs = 0;  // docker: training time of this object, with mesh updates
+     // int total_time_spent = 0;
+     while(1)
+     {
+@@ -385,7 +396,7 @@
+         {
+             for(int i=0;i<train_step;i++)
+             {
+-                // auto start_time = std::chrono::high_resolution_clock::now();
++                const auto stepStart = std::chrono::steady_clock::now();
+                 mpModel->Train_Step_Online(mpTrainData,mDataMutexIdx,GetTrainIters(train_step_count));
+                 // auto end_time = std::chrono::high_resolution_clock::now();
+                 train_step_count += 1;
+@@ -404,6 +415,7 @@
+                     // total_time_spent += time_spent;
+                     // mpModel->SaveMesh(std::to_string(mnIdentifier) + "_" + std::to_string(mClass) + "_" + std::to_string(total_time_spent) + ".obj");
+                 }
++                trainMs += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - stepStart).count();
+             }
+         }
+ 
+@@ -414,11 +426,28 @@
+     }
+     
+     //last time 
++    const auto lastStart = std::chrono::steady_clock::now();
+     mpModel->Train_Step_Online(mpTrainData,mDataMutexIdx,GetTrainIters(train_step_count));
+     mpModel->GenerateMesh(mpModel->mpInferenceStream,mMeshData,"");
+     //mpModel->TransMesh(mMeshData);
+     mpModel->TransCPUMesh(mpModel->mpInferenceStream,mCPUMeshData);
+-    mpModel->SaveMesh(std::to_string(mnIdentifier) + "_" + std::to_string(mClass) + ".ply");
++    trainMs += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - lastStart).count();
++    if (const char* meshDir = std::getenv("PRENOM_MESH_DIR"))
++    {
++        // docker: one file per object (upstream: one per class), and the pose and box that place it in the world
++        const std::string base = std::string(meshDir) + "/" + std::to_string(mId) + "_" + std::to_string(mClass);
++        mpModel->SaveMesh(base + ".ply");
++        std::ofstream info(base + ".json");
++        info << "{\"id\": " << mId << ", \"class\": " << mClass << ", \"iterations\": " << mpModel->mnTrainingStep
++             << ", \"train_ms\": " << trainMs << ", \"boxes\": " << mnBbox << ", \"half_size\": ["
++             << mBoundingBox.max[0] << ", " << mBoundingBox.max[1] << ", " << mBoundingBox.max[2] << "], \"T_object_world\": [";
++        for (int r = 0; r < 4; r++)
++            for (int c = 0; c < 4; c++)
++                info << mObjTow(r, c) << (r * 4 + c < 15 ? ", " : "");
++        info << "]}" << std::endl;
++    }
++    else
++        mpModel->SaveMesh(std::to_string(mnIdentifier) + "_" + std::to_string(mClass) + ".ply");
+     cout<<"Id: "<<mId<<" finished! "<<endl;
+     
+ }
+diff -ru a/dependencies/Multi-Object-NeRF/Core/src/nerf_model.cu b/dependencies/Multi-Object-NeRF/Core/src/nerf_model.cu
+--- a/dependencies/Multi-Object-NeRF/Core/src/nerf_model.cu	2026-12-30 08:02:41.791878644 +0100
++++ b/dependencies/Multi-Object-NeRF/Core/src/nerf_model.cu	2026-12-30 08:03:06.321037911 +0100
+@@ -36,6 +36,7 @@
+ #include <string>
+ #include <memory>
+ #include <chrono>
++#include <cstdlib>
+ #include <curand_kernel.h>
+ 
+ #define GRID_SIZE 64
+@@ -1544,6 +1545,8 @@
+ 
+ NeRF_Model::NeRF_Model(int id, int GPUid, const BoundingBox& BBox, const Eigen::Matrix4f& ObjTow, uint8_t InstanceId)
+ {
++    if (const char* seedEnv = std::getenv("PRENOM_SEED"))  // docker: other random numbers for repeated runs
++        m_seed = std::atoi(seedEnv);
+     mId = id;
+     mGPUid = GPUid;
+     mBoundingBox = BBox;
+@@ -1618,7 +1621,7 @@
+     size_t nNetworkParams = mpNetwork->n_params() - nEncodingParms;
+     cout << " total_encoding_params=" << nEncodingParms << " total_network_params=" << nNetworkParams <<endl;
+ 
+-    mpTrainer = std::make_shared<tcnn::Trainer<float, precision_t, precision_t>>(mpNetwork, mpOptimizer, mpLoss);
++    mpTrainer = std::make_shared<tcnn::Trainer<float, precision_t, precision_t>>(mpNetwork, mpOptimizer, mpLoss, m_seed);
+ 	mnTrainingStep = 0;
+ 
+     // set lambdas
+@@ -1666,7 +1669,7 @@
+ 		std::cout << "Exception while loading model: " << e.what() << std::endl;
+         return false;
+ 	}
+-    mbLoadDensity = true;
++    mbLoadDensity = std::getenv("PRENOM_NO_RAY_SAMPLING") == nullptr;  // docker: ablation, uniform ray samples
+     return true;
+ }
+ 
+@@ -1757,6 +1760,8 @@
+     curandStatus_t cst;
+     cst = curandCreateGenerator(&mGen, CURAND_RNG_PSEUDO_XORWOW);
+     assert(CURAND_STATUS_SUCCESS == cst);
++    if (std::getenv("PRENOM_SEED"))
++        curandSetPseudoRandomGeneratorSeed(mGen, m_seed);
+     curandSetStream(mGen,pStream);
+     
+     int samplenum = mnRaysPerBatch * 2;     //rays * 2
+diff -ru a/examples/RGBD/rgbd_tum.cc b/examples/RGBD/rgbd_tum.cc
+--- a/examples/RGBD/rgbd_tum.cc	2026-12-30 08:02:41.786878612 +0100
++++ b/examples/RGBD/rgbd_tum.cc	2026-12-30 08:02:41.808878755 +0100
+@@ -14,6 +14,7 @@
+ #include<algorithm>
+ #include<fstream>
+ #include<chrono>
++#include<cstdlib>
+ #include <unistd.h>
+ #include<opencv2/core/core.hpp>
+ 
+@@ -47,8 +48,15 @@
+ 
+     int nImages = vstrImageFilenames.size();
+ 
++    // docker: optional factor on the image timestamps used for pacing (1 = sensor rate, as upstream)
++    const char* stretchEnv = std::getenv("PRENOM_TIME_STRETCH");
++    const double stretch = stretchEnv ? std::atof(stretchEnv) : 1.0;
++    int nLate = 0;
++    double maxLate = 0;
++
+     // Create SLAM system. It initializes all system threads and gets ready to process frames.
+-    ORB_SLAM2::System SLAM(argv[1],strDatasetConfig,strNeRFConfig,strDataset,nImages,ORB_SLAM2::System::RGBD,true);
++    ORB_SLAM2::System SLAM(argv[1],strDatasetConfig,strNeRFConfig,strDataset,nImages,ORB_SLAM2::System::RGBD,
++                           std::getenv("PRENOM_NO_VIEWER") == nullptr);  // docker: viewer can be switched off
+ 
+     // Vector for tracking time statistics
+     vector<float> vTimesTrack;
+@@ -121,13 +129,19 @@
+         // minimum time to be slept is until the next timestamp
+         auto current_time = std::chrono::high_resolution_clock::now();
+         double current_ttrack= std::chrono::duration_cast<std::chrono::duration<double> >(current_time - start_time).count();
+-        double min_time_to_sleep = limitT - current_ttrack;
++        double min_time_to_sleep = limitT * stretch - current_ttrack;
++        if (min_time_to_sleep < 0)
++        {
++            nLate++;
++            maxLate = max(maxLate, -min_time_to_sleep);
++        }
+         if (min_time_to_sleep > 0)
+             usleep(min_time_to_sleep*1e6);
+     }
+ 
+     auto pre_end_time = std::chrono::high_resolution_clock::now();
+     double pre_ttrack= std::chrono::duration_cast<std::chrono::duration<double> >(pre_end_time - start_time).count();
++    std::cout << "[docker] frames behind schedule: " << nLate << " of " << nImages << ", max delay " << maxLate << " s" << std::endl;
+     std::cout << "Pre-Finish time: " << pre_ttrack<< "s" << std::endl;
+ 
+     usleep(1*1e6);
